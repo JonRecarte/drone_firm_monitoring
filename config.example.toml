@@ -25,6 +25,20 @@ thrust = 30500
 hover_thrust = 31000
 imu_hz = 1000             # as the real Crazyflie; keep it above 1/step
 gyro_lpf_tau_s = 0.0      # bridge-side gyro low-pass in s (0 = off; the firmware filters it)
+# Every this many ms of simulated time, read what the firmware uses: CPU share per FreeRTOS task,
+# unused stack, heap and instructions (Grafana: "Firmware resources"). It is read from RAM with
+# Renode paused, so it does not change the flight; it makes the run ~1 % slower. 0 = off.
+resources_ms = 100
+# With it, also read the firmware's own log variables (attitude estimate, PID terms, supervisor…,
+# ~530 of them; engine/firmware/log_<version>.tsv). Same reading, same guarantee.
+log_vars = true
+# Roll and pitch doublets: +doublet_deg for half of doublet_s, then -doublet_deg, starting at
+# roll_doublet_at_s and pitch_doublet_at_s simulated seconds. They tilt the drone a little and
+# bring it back, to compare its attitude estimate with Webots. 0 = off (plain hover).
+doublet_deg = 0.0
+doublet_s = 1.0
+roll_doublet_at_s = 10.0
+pitch_doublet_at_s = 15.0
 loop_hz = 12              # clock mode only
 duration_s = 30           # simulated seconds in lockstep, wall seconds in clock mode
 gate_timeout_s = 900      # how long to wait for the firmware to boot (minutes in Renode)

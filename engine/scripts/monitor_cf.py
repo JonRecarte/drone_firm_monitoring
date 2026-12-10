@@ -138,6 +138,117 @@ def mc_imu_burst(n, gx, gy, gz, ax, ay, az):
     print "fed=%d" % count
 
 
+# --- BMP388: physical units -> raw readings (BEGIN; plain Python, also run by the tests) -----
+# Renode's Sensors.BMP388 (renode-infrastructure c9c51b2d) copies whatever FeedPTSample gets
+# straight into its 24-bit data registers ("//FIXME add conversion" in PtoByte/TtoByte): it
+# expects the chip's raw, uncompensated ADC readings, not Pa and degC. Fed 101318 Pa and 25 degC,
+# the firmware read 1375.8 hPa and -123 degC (measured 2 Dec 2026, reproduced by hand on 4 Dec).
+# So we invert Bosch's floating-point compensation (bmp3.c in the firmware) with the calibration
+# the model exposes, and feed the raw readings a real chip would give for that pressure.
+_BMP388_CALIB_ADDR = 0x31  # NVM_PAR_T1 .. NVM_PAR_P11, 21 bytes
+_BMP388_CALIB_FALLBACK = (0xC5, 0x6A, 0xDD, 0x48, 0xF6, 0xE8, 0x01, 0x25, 0xF7, 0x23, 0x00,
+                          0x21, 0x60, 0x9E, 0x75, 0xF3, 0xF6, 0x78, 0x40, 0x13, 0xC4)  # the model's, c9c51b2d
+
+
+def _s8(b):
+    return b - 256 if b > 127 else b
+
+
+def _s16(lo, hi):
+    v = (hi << 8) | lo
+    return v - 65536 if v > 32767 else v
+
+
+def _bmp_parse(r):
+    """The same quantised coefficients as parse_calib_data() in the firmware's bmp3.c."""
+    return {
+        "t1": ((r[1] << 8) | r[0]) / 0.00390625,
+        "t2": ((r[3] << 8) | r[2]) / 1073741824.0,
+        "t3": _s8(r[4]) / 281474976710656.0,
+        "p1": (_s16(r[5], r[6]) - 16384) / 1048576.0,
+        "p2": (_s16(r[7], r[8]) - 16384) / 536870912.0,
+        "p3": _s8(r[9]) / 4294967296.0,
+        "p4": _s8(r[10]) / 137438953472.0,
+        "p5": ((r[12] << 8) | r[11]) / 0.125,
+        "p6": ((r[14] << 8) | r[13]) / 64.0,
+        "p7": _s8(r[15]) / 256.0,
+        "p8": _s8(r[16]) / 32768.0,
+        "p9": _s16(r[17], r[18]) / 281474976710656.0,
+        "p10": _s8(r[19]) / 281474976710656.0,
+        "p11": _s8(r[20]) / 36893488147419103232.0,
+    }
+
+
+def _bmp_compensate(raw_p, raw_t, c):
+    """What the firmware computes from raw readings: (temperature degC, pressure Pa)."""
+    d = raw_t - c["t1"]
+    t = d * c["t2"] + d * d * c["t3"]
+    o1 = c["p5"] + c["p6"] * t + c["p7"] * t * t + c["p8"] * t ** 3
+    o2 = raw_p * (c["p1"] + c["p2"] * t + c["p3"] * t * t + c["p4"] * t ** 3)
+    return t, o1 + o2 + raw_p * raw_p * (c["p9"] + c["p10"] * t) + raw_p ** 3 * c["p11"]
+
+
+def _bmp_raw(pressure_pa, temp_c, c):
+    """Raw (pressure, temperature) readings that the firmware turns into pressure_pa and temp_c."""
+    d = temp_c / c["t2"]  # temperature: t = d*t2 + d^2*t3 with d = raw_t - t1 (Newton)
+    for _ in range(20):
+        step = (d * c["t2"] + d * d * c["t3"] - temp_c) / (c["t2"] + 2.0 * d * c["t3"])
+        d -= step
+        if abs(step) < 1e-3:
+            break
+    raw_t = int(round(min(16777215.0, max(0.0, c["t1"] + d))))
+    d = raw_t - c["t1"]
+    t = d * c["t2"] + d * d * c["t3"]  # the temperature the firmware will use for the pressure
+    a = c["p1"] + c["p2"] * t + c["p3"] * t * t + c["p4"] * t ** 3
+    b = c["p9"] + c["p10"] * t
+    o1 = c["p5"] + c["p6"] * t + c["p7"] * t * t + c["p8"] * t ** 3
+    x = (pressure_pa - o1) / a  # pressure: cubic in the raw reading (Newton from the linear guess)
+    for _ in range(30):
+        step = (o1 + a * x + b * x * x + c["p11"] * x ** 3 - pressure_pa) / (a + 2.0 * b * x + 3.0 * c["p11"] * x * x)
+        x -= step
+        if abs(step) < 1e-3:
+            break
+    return int(round(min(16777215.0, max(0.0, x)))), raw_t
+# --- BMP388 (END) ---------------------------------------------------------------------------
+
+
+_bmp_par = None   # coefficients, read once from the model
+_bmp_last = None  # ((pressure_pa, temp_c), (raw_p, raw_t)): the same input is not converted twice
+
+
+def _bmp_calib(baro):
+    global _bmp_par
+    if _bmp_par is None:
+        try:  # constant registers without callbacks: reading them changes nothing
+            r = [int(baro.RegistersCollection.Read(_BMP388_CALIB_ADDR + i)) for i in range(21)]
+        except Exception:
+            r = list(_BMP388_CALIB_FALLBACK)
+        _bmp_par = _bmp_parse(r)
+    return _bmp_par
+
+
+def _baro_feed(baro, pressure_pa, temp_c):
+    """FeedPTSample in physical units (Pa, degC): converted to the raw readings the model expects."""
+    global _bmp_last
+    key = (float(pressure_pa), float(temp_c))
+    if _bmp_last is None or _bmp_last[0] != key:
+        _bmp_last = (key, _bmp_raw(key[0], key[1], _bmp_calib(baro)))
+    raw_p, raw_t = _bmp_last[1]
+    baro.FeedPTSample(float(raw_p), float(raw_t), 1)
+
+
+def mc_baro_raw(pressure_pa=101325, temp_c=25):
+    """Show the raw readings fed to the BMP388 model for a pressure/temperature, and what the
+    firmware's compensation turns them back into."""
+    machine = _require_machine()
+    if machine is None:
+        return
+    c = _bmp_calib(machine["sysbus.i2c3.bmp_baro"])
+    raw_p, raw_t = _bmp_raw(float(pressure_pa), float(temp_c), c)
+    t, p = _bmp_compensate(raw_p, raw_t, c)
+    print "baro_raw raw_p=%d raw_t=%d back_p=%.2f back_t=%.3f" % (raw_p, raw_t, p, t)
+
+
 def mc_baro_tick(pressure_pa, temp_c):
     """Feed one barometer pressure/temperature sample."""
     machine = _require_machine()
@@ -146,7 +257,7 @@ def mc_baro_tick(pressure_pa, temp_c):
     paused = machine.ObtainPausedState()
     try:
         baro = machine["sysbus.i2c3.bmp_baro"]
-        baro.FeedPTSample(float(pressure_pa), float(temp_c), 1)
+        _baro_feed(baro, pressure_pa, temp_c)
     finally:
         paused.Dispose()
 
@@ -234,7 +345,7 @@ def mc_imu_stream_start(hz, gx, gy, gz, ax, ay, az, baro_hz=0, pressure=101325, 
             if baro is not None and baro_every > 0 and (n % baro_every) == 0:
                 for f in baro_fifos:
                     _drain(f)
-                baro.FeedPTSample(s[6], s[7], 1)
+                _baro_feed(baro, s[6], s[7])
             _stream_n = n + 1
         except Exception:
             pass
@@ -794,34 +905,102 @@ def mc_imu_backlog():
     print "gyro=%d accel=%d baro_p=%d baro_t=%d" % (g.SamplesCount, a.SamplesCount, p.SamplesCount, t.SamplesCount)
 
 
-# --- I2C interrupt line (experimental) ----------------------------------------------------
-# Renode's STM32F4_I2C (renode-infrastructure c9c51b2d) applies a change of ITBUFEN/ITEVTEN
-# (CR2 bits 10/9) only at the nearest synced state. Until then the event interrupt stays
-# asserted: when the firmware disables ITBUFEN after TXE (i2c_drv.c, reading a sensor register)
-# the ISR runs again and again, ~630 times per ms of firmware (measured 9 Nov 2026 with
-# Renode's profiler). On the real STM32 the line drops as soon as the bit is cleared.
-# This replaces the change callback of both bits with one that updates the line at once.
+# --- Resource usage of the firmware (read-only) ------------------------------------------
+# Reads, from outside, what the stock firmware already keeps: the instructions executed so far,
+# every FreeRTOS task with its CPU time (ulRunTimeCounter, in microseconds of virtual time:
+# configGENERATE_RUN_TIME_STATS is on in crazyflie-firmware 2026.08) and its unused stack, and
+# the heap. Call it with the emulation paused (between lockstep steps): it only reads RAM, never
+# a peripheral register, so the firmware runs exactly as without it.
+# Addresses and offsets of crazyflie-firmware 2026.08, cf2.elf sha256 7c27a4cc..., from gdb
+# (ptype /o TCB_t, List_t). The output reports how many tasks it found against the kernel's own
+# count, so a different firmware shows up as a mismatch.
 
-def mc_i2c_fast_irq():
+_RES_LISTS = [0x20016914 + 20 * i for i in range(6)] + [
+    0x200169a8, 0x200169bc, 0x200169e0, 0x200169f8, 0x20016a0c]  # ready[6], delayed1/2, pending, suspended, deleted
+_RES_N_TASKS = 0x20016994                                       # uxCurrentNumberOfTasks
+_RES_HEAP_FREE, _RES_HEAP_MIN = 0x200168a0, 0x200168a4          # xFreeBytesRemaining, xMinimumEverFreeBytesRemaining
+_TCB_STACK, _TCB_NAME, _TCB_RUNTIME = 48, 52, 84                # pxStack, pcTaskName[10], ulRunTimeCounter
+_STACK_FILL = 0xA5A5A5A5                                        # tskSTACK_FILL_BYTE, in words
+
+
+def _rd32(bus, addr):
+    return long(bus.ReadDoubleWord(addr))
+
+
+def mc_resources():
     machine = _require_machine()
     if machine is None:
         return
-    i2c = machine["sysbus.i2c3"]
-    flags = BindingFlags.NonPublic | BindingFlags.Instance
-    update = i2c.GetType().GetMethod("Update", flags)
-    def immediate(old_value, new_value):
-        update.Invoke(i2c, None)
-    patched = []
-    for name in ("bufferInterruptEnable", "eventInterruptEnable"):
-        field = i2c.GetType().GetField(name, flags).GetValue(i2c)
-        t = field.GetType()
-        info = None
-        while t is not None and info is None:
-            info = t.GetField("changeCallback", flags)
-            t = t.BaseType
-        if info is None:
-            print "error=changeCallback not found for %s" % name
-            return
-        info.SetValue(field, Action[Boolean, Boolean](immediate))
-        patched.append(name)
-    print "i2c_fast_irq=on fields=%s" % ",".join(patched)
+    if EmulationManager.Instance.CurrentEmulation.IsStarted:
+        print "error=emulation is running (pause it first)"
+        return
+    bus = machine.SystemBus
+    tcbs = []
+    for lst in _RES_LISTS:
+        end = lst + 8                       # xListEnd (MiniListItem_t)
+        item = _rd32(bus, end + 4)          # xListEnd.pxNext
+        guard = 0
+        while item != end and guard < 64:
+            tcb = _rd32(bus, item + 12)     # pvOwner
+            if tcb not in tcbs:
+                tcbs.append(tcb)
+            item = _rd32(bus, item + 4)     # pxNext
+            guard += 1
+    tasks = []
+    for tcb in tcbs:
+        name = ""
+        for i in range(10):
+            c = int(bus.ReadByte(tcb + _TCB_NAME + i))
+            if c == 0:
+                break
+            name += chr(c) if 32 < c < 127 else "_"
+        stack = _rd32(bus, tcb + _TCB_STACK)
+        free = 0
+        while free < 16384 and _rd32(bus, stack + 4 * free) == _STACK_FILL:
+            free += 1
+        tasks.append("%s,%d,%d" % (name, _rd32(bus, tcb + _TCB_RUNTIME), 4 * free))
+    cpu = machine["sysbus.cpu"]
+    print "res ins=%d virt=%.6f found=%d kernel=%d heap_free=%d heap_min=%d tasks=%s" % (
+        long(cpu.ExecutedInstructions),
+        EmulationManager.Instance.CurrentEmulation.MasterTimeSource.ElapsedVirtualTime.TotalSeconds,
+        len(tcbs), _rd32(bus, _RES_N_TASKS),
+        _rd32(bus, _RES_HEAP_FREE), _rd32(bus, _RES_HEAP_MIN), "|".join(tasks))
+
+
+# --- Firmware log variables (read-only) ------------------------------------------------------
+# The firmware's own log variables (the ones a real Crazyflie streams over the radio), read from RAM
+# with the emulation paused, like `resources`. The table (name, type, address) comes from the ELF's
+# log table, one file per firmware build (engine/firmware/log_<version>.tsv), mounted by dfm at
+# /dfm/logvars.tsv. Values are printed raw, in hex and in table order; the bridge decodes them.
+
+_LOGV_SIZE = {"u8": 1, "i8": 1, "u16": 2, "i16": 2, "f16": 2, "u32": 4, "i32": 4, "f32": 4}
+_logv_table = None
+
+
+def mc_logvars(path="/dfm/logvars.tsv"):
+    global _logv_table
+    machine = _require_machine()
+    if machine is None:
+        return
+    if EmulationManager.Instance.CurrentEmulation.IsStarted:
+        print "error=emulation is running (pause it first)"
+        return
+    if _logv_table is None:
+        table = []
+        for line in open(path):
+            if line.startswith("#") or not line.strip():
+                continue
+            name, typ, addr = line.split("\t")
+            table.append((_LOGV_SIZE[typ], long(addr.strip(), 16)))
+        _logv_table = table
+    bus = machine.SystemBus
+    out = []
+    for size, addr in _logv_table:
+        if size == 1:
+            v = long(bus.ReadByte(addr))
+        elif size == 2:
+            v = long(bus.ReadWord(addr))
+        else:
+            v = long(bus.ReadDoubleWord(addr))
+        out.append("%x" % v)
+    print "logv n=%d %s" % (len(out), ",".join(out))

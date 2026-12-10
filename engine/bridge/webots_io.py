@@ -331,6 +331,26 @@ class WebotsPlant:
             out.append(0.0)
         return (out[0], out[1], out[2], out[3])
 
+    def truth(self) -> dict[str, float]:
+        """Ground truth of the drone's pose, to compare with the firmware's own estimate.
+
+        Only reads devices the world already enables (gps, inertial_unit), so it does not change
+        the simulation. Values are in Webots' frame and conventions (ENU, metres and degrees) and
+        are NOT converted to the firmware's: check each axis's sign before comparing (the gyro's
+        z is sent to the firmware with its sign flipped, see YAW_SIGN_TO_FW).
+        """
+        out: dict[str, float] = {}
+        try:
+            if self._gps is not None:
+                p = self._gps.getValues()
+                out["x"], out["y"] = float(p[0]), float(p[1])
+            if self._imu is not None:
+                r, p_, y = self._imu.getRollPitchYaw()
+                out["roll"], out["pitch"], out["yaw"] = math.degrees(r), math.degrees(p_), math.degrees(y)
+        except Exception:
+            pass
+        return out
+
     def unstick_for_takeoff(self, xyz=None, force: bool = False) -> None:
         """
         After a long sit (or a crash), floor contact can lock the craft so

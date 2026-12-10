@@ -27,7 +27,7 @@ if _ROOT not in sys.path:
 
 from bridge.frames import AxisMap, pressure_pa_to_cf_asl  # noqa: E402
 from bridge.motor_map import MotorRatios, ThrustMap  # noqa: E402
-from bridge.renode_io import RenodeBridge  # noqa: E402
+from bridge.renode_io import RenodeBridge, load_log_table  # noqa: E402
 from bridge.telemetry import CycleSample, TelemetryWriter  # noqa: E402
 from bridge.webots_io import FakePlant, open_plant  # noqa: E402
 
@@ -64,6 +64,13 @@ def parse_args() -> argparse.Namespace:
         help="Lockstep step (ms), rounded to whole Webots steps; 0 = the world's basicTimeStep",
     )
     p.add_argument("--quantum-us", type=int, default=10000, help="Renode time quantum in lockstep (us)")
+    p.add_argument("--resources-ms", type=float, default=0.0,
+                   help="lockstep: every this many ms of simulated time, read the firmware's resource "
+                        "usage (CPU share per FreeRTOS task, unused stack, heap, instructions) with Renode "
+                        "paused, which does not change the run; 0 = never")
+    p.add_argument("--logvars", default=None,
+                   help="with --resources-ms: also read the firmware's log variables listed in this table "
+                        "(engine/firmware/log_<version>.tsv, the one dfm mounts in the container)")
     p.add_argument(
         "--force-ratio",
         type=float,
@@ -78,6 +85,15 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--roll", type=float, default=0.0)
     p.add_argument("--pitch", type=float, default=0.0)
+    p.add_argument("--doublet-deg", type=float, default=0.0,
+                   help="lockstep: attitude doublet to excite roll and pitch: +A deg for the first half "
+                        "of --doublet-s and -A for the second (so the drone ends where it started, nearly "
+                        "still), added to --roll/--pitch; 0 = off")
+    p.add_argument("--doublet-s", type=float, default=1.0, help="length of each doublet, s")
+    p.add_argument("--roll-doublet-at", type=float, default=10.0,
+                   help="simulated seconds after the flight starts when the roll doublet begins")
+    p.add_argument("--pitch-doublet-at", type=float, default=15.0,
+                   help="simulated seconds after the flight starts when the pitch doublet begins")
     p.add_argument("--yaw-rate", type=float, default=0.0)
     p.add_argument(
         "--alt-hold",
@@ -159,6 +175,29 @@ def _clamp(x: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, x))
 
 
+def derive_resources(res: dict, prev: dict | None) -> None:
+    """Adds to a resources() reading what the dashboard plots, from the previous reading: the
+    share of CPU time of each task (the firmware's counters all run on the same clock, so shares
+    are valid even though that clock is slow in Renode), the total load (100 - IDLE) and the
+    instructions per second of virtual time. Also the smallest unused stack of any task."""
+    stacks = [t["stack_free_b"] for t in res["task"].values()]
+    if stacks:
+        res["stack_free_min_b"] = min(stacks)
+    if prev is None:
+        return
+    dt = res["fw_t"] - prev["fw_t"]
+    if dt > 0:
+        res["ins_mps"] = (res["ins"] - prev["ins"]) / dt / 1e6
+    deltas = {name: t["cpu_us"] - prev["task"].get(name, {"cpu_us": t["cpu_us"]})["cpu_us"]
+              for name, t in res["task"].items()}
+    total = sum(d for d in deltas.values() if d > 0)
+    if total > 0:
+        for name, d in deltas.items():
+            res["task"][name]["share_pct"] = 100.0 * max(d, 0.0) / total
+        if "IDLE" in deltas:
+            res["cpu_load_pct"] = 100.0 - res["task"]["IDLE"]["share_pct"]
+
+
 def main() -> int:
     args = parse_args()
     axis_map = _parse_gyro_sign(args.gyro_sign)
@@ -219,6 +258,10 @@ def main() -> int:
     # Lockstep step: a whole number of Webots basic steps (one by default).
     n_sub = max(1, round(args.step_ms / plant.timestep)) if lockstep and args.step_ms > 0 else 1
     step_s = n_sub * plant.timestep_s if lockstep else None
+    res_every = max(1, round(args.resources_ms / 1000.0 / step_s)) if lockstep and args.resources_ms > 0 else 0
+    log_table = load_log_table(args.logvars) if res_every and args.logvars else []
+    if log_table:
+        print(f"Firmware log variables: {len(log_table)} from {args.logvars}", flush=True)
     if lockstep:
         # The firmware can only stabilise the drone with a small step and fast rotors (measured
         # 5-6 Nov 2026). dfm shows these lines under its table.
@@ -295,6 +338,12 @@ def main() -> int:
         thrust = _clamp(bias + u * 14000.0, 16000.0, 52000.0)
         return thrust, u
 
+    def _doublet(ts: float, at: float) -> float:
+        """+A for the first half of the doublet starting at `at`, -A for the second, else 0."""
+        if args.doublet_deg == 0.0 or not (at <= ts < at + args.doublet_s):
+            return 0.0
+        return args.doublet_deg if ts < at + args.doublet_s / 2.0 else -args.doublet_deg
+
     def run_lockstep() -> None:
         """Each step: Webots advances step_s with the last motors, then the firmware advances
         exactly step_s with the new sensors and setpoint, and its motors drive the next step.
@@ -313,6 +362,8 @@ def main() -> int:
         # previous step) the telemetry/status output and the whole step.
         perf = time.perf_counter
         prev_out_ms = prev_step_ms = None  # unknown on the first step
+        k = 0  # lockstep steps done
+        prev_res = None
         while True:
             p0 = perf()
             for _ in range(n_sub):
@@ -336,8 +387,13 @@ def main() -> int:
                 thrust, u = _host_alt_thrust(alt, vz, dt, last_thrust)
             else:
                 thrust, u = args.thrust, 0.0
+            # Attitude setpoint: --roll/--pitch plus the doublets, if any (0 when off, so a normal
+            # flight sends exactly the same setpoint as before).
+            ts = t_sim - sim_start
+            sp_roll = args.roll + _doublet(ts, args.roll_doublet_at)
+            sp_pitch = args.pitch + _doublet(ts, args.pitch_doublet_at)
             p3 = perf()
-            motors, fw_t = renode.lockstep_step(args.roll, args.pitch, fw_yaw_rate, thrust, sample, step_s)
+            motors, fw_t = renode.lockstep_step(sp_roll, sp_pitch, fw_yaw_rate, thrust, sample, step_s)
             p4 = perf()
             # No take-off teleport here: the drone only seemed stuck to the floor because the
             # model's rotors take ~2 s to spin up (measured 5 Nov 2026), and teleporting it
@@ -355,7 +411,26 @@ def main() -> int:
                 "t_step_prev_ms": prev_step_ms,
             }
             timing.update(getattr(renode, "last_step_timing", {}))
-            timing = {k: v for k, v in timing.items() if v is not None}
+            timing = {key: v for key, v in timing.items() if v is not None}
+            k += 1
+            extra = {"fw_t": fw_t, **timing}
+            # Webots' pose at the same instant as the sensor sample (motors are applied, but
+            # physics has not stepped yet). Stored as truth_x/y and truth_roll/pitch/yaw.
+            extra["truth"] = plant.truth()
+            if args.doublet_deg != 0.0:
+                extra["sp_roll"], extra["sp_pitch"] = sp_roll, sp_pitch  # what the firmware is asked for
+            last = args.seconds > 0 and (t_sim - sim_start) >= args.seconds
+            if res_every > 0 and (k % res_every == 0 or last):
+                # Renode is paused here, so this read does not change what the firmware does.
+                p_res = perf()
+                res = renode.resources()
+                extra["t_res_ms"] = (perf() - p_res) * 1000.0
+                derive_resources(res, prev_res)
+                extra["res"], prev_res = res, res
+                if log_table:
+                    p_log = perf()
+                    extra["log"] = renode.logvars(log_table)
+                    extra["t_log_ms"] = (perf() - p_log) * 1000.0
             if telem is not None:
                 telem.write_cycle(
                     CycleSample(
@@ -370,7 +445,7 @@ def main() -> int:
                         gyro=[sample.gx, sample.gy, sample.gz],
                         accel=[sample.ax, sample.ay, sample.az],
                         pressure=float(sample.pressure),
-                        extra={"fw_t": fw_t, **timing},
+                        extra=extra,
                     )
                 )
             if now - last_status >= args.status_every:
@@ -494,6 +569,13 @@ def main() -> int:
                 sync=args.sync,
                 step_s=step_s,
                 imu_hz=args.imu_hz,
+                resources_ms=args.resources_ms if lockstep else 0,
+                resources_every_steps=res_every,
+                log_vars=len(log_table),
+                doublet_deg=args.doublet_deg if lockstep else 0.0,
+                doublet_s=args.doublet_s,
+                roll_doublet_at=args.roll_doublet_at,
+                pitch_doublet_at=args.pitch_doublet_at,
             )
         if lockstep:
             run_lockstep()

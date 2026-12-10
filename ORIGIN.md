@@ -57,6 +57,29 @@ Since version 0.2 (lockstep):
 - **Renode configuration** (`scripts/renode.config`, mounted by `dfm`): the monitor history
   goes to `/dev/null`, because Renode rewrote the whole history file after every command.
 - **Timing fields** in the telemetry (`t_*_ms`, `rn_*`): where the time of each step goes.
+- **Firmware resources** (`resources` in `scripts/monitor_cf.py`, `--resources-ms` in the bridge,
+  on by default in `dfm`): with Renode paused between steps, the bridge reads from the firmware's
+  RAM the instructions executed, every FreeRTOS task with its CPU time (`ulRunTimeCounter`, which
+  the stock firmware already keeps) and unused stack, and the heap. It only reads RAM, so the
+  flight is bit-identical with or without it (checked over 15 000 steps).
+- **Firmware log variables** (`engine/firmware/log_<version>.tsv`, `logvars` in
+  `scripts/monitor_cf.py`, `--logvars` in the bridge, on by default in `dfm`): the ~530 log
+  variables of the firmware that live in RAM (attitude estimate, controller and PID terms, sensors as
+  the firmware sees them, supervisor…), taken from the ELF's log table with gdb and read the same
+  way, with Renode paused. `dfm` only reads them if the table belongs to the exact firmware in the
+  image (same sha256).
+- **Barometer units** (`scripts/monitor_cf.py`): Renode's BMP388 model copies whatever it is fed
+  straight into its data registers ("FIXME add conversion"), i.e. it expects the chip's raw ADC
+  readings, but the bridge fed Pa and °C. The firmware read 1375.8 hPa and −123 °C for 101 318 Pa
+  and 25 °C, and estimated −2573 m. Every sample is now converted to the raw readings a real chip
+  would give, inverting Bosch's compensation (the firmware's `bmp3.c`) with the calibration the
+  model exposes (error below 0.03 Pa from 90 to 110 kPa and 0 to 40 °C).
+- **Ground truth** (`bridge/webots_io.py`): in lockstep every step stores Webots' position and
+  attitude (`truth_x`, `truth_y`, `truth_roll`, `truth_pitch`, `truth_yaw`, in Webots' frame) to
+  compare with the firmware's estimate. It only reads devices the world already has.
+- **Attitude doublets** (`--doublet-deg` and friends; `doublet_deg` in `dfm`, off by default):
+  +A degrees of roll (then pitch) for half a second and −A for the next half, to see how the drone
+  and its estimate respond.
 - **World checks**: in lockstep the bridge warns if the physics step is above 4 ms or the
   propeller motors are too slow (`maxTorque` below 100).
 - `image/entrypoint.py` is mounted by `dfm` from the repo; with `DFM_START_PAUSED=1` it
@@ -77,6 +100,30 @@ In `monitoring/` (compared with `drone-monitoring@e8dcd06`):
   every chart and one value per drone in the summary; points without the tag show up as
   `(untagged)`. The **Session** selector was removed. Time-series panels that used three
   fixed decimals now use automatic ones, so an axis reads `12.5 m` instead of `12.500 m`.
+- Since version 0.2.2, three new sections at the top of the dashboard:
+  - **Firmware resources**: CPU load and instructions (marked *uncalibrated*), tightest stack,
+    heap, number of tasks and the firmware's own sensor-to-motor latency (log
+    `stabilizer.intToOut`, in firmware microseconds, *uncalibrated*), each as a figure with its
+    worst value in the range and its chart right below; then the CPU share and the unused stack of each FreeRTOS task (with the task's
+    full name), and the cost of each read.
+  - **Firmware vs reality**: each panel pairs what the firmware reads or estimates (its own log
+    variables) with the truth (what the bridge sent, or what Webots says): gyroscope,
+    accelerometer, barometer, roll, pitch, yaw, altitude, vertical speed, and motors, with the
+    largest gap of the motor chain. Pitch and yaw are shown with the firmware's sign flipped
+    (legacy pitch convention; mirrored yaw), and the altitude estimate shifted by its mean
+    difference from Webots (the firmware uses a fixed 1015.7 hPa reference). It ends with the
+    firmware clock minus the simulation clock (constant in lockstep), the thrust command sent
+    against the one the firmware received, where the time of each step goes on the host, and
+    the firmware supervisor's state (armed, can fly, flying, tumbled, locked, crashed).
+  - **Firmware internals**: more of the firmware's log variables, without a truth to compare
+    with: the gyroscope's raw register counts, the largest variance the firmware measured while
+    calibrating the gyro bias (0 = the emulated sensor has no noise), the supervisor's
+    acceleration norm, the P, I and D terms of the rate PID per axis, the attitude PID's P and
+    I terms, and the commands the controller hands to the motor mixer. They are snapshots
+    taken every 100 ms of simulated time, so a fast tremor shows as scattered points.
+- Since version 0.2.2, the **Sensors · plant → firmware** section is gone: its gyroscope,
+  accelerometer and pressure charts are now part of *Firmware vs reality*, next to what the
+  firmware read. Descriptions that still explained the old clock mode now describe lockstep.
 
 ## Not copied
 

@@ -90,6 +90,24 @@ all drones.
 Flights of drones with the same name are drawn on the same line. To look at one flight
 only, choose its time range in the top right corner, or drag across a chart to zoom in.
 
+The first section, **Firmware resources**, shows what the firmware uses on its emulated
+microcontroller: the CPU share of each FreeRTOS task, the total CPU load, the instructions
+per second, the unused stack of each task, the free heap and the sensor-to-motor latency the
+firmware measures itself. The bridge reads them from the
+firmware's memory every 100 ms of simulated time with Renode paused, so reading them does not
+change the flight (a flight with these reads is bit-identical to one without). Each panel's
+description says what its numbers mean and their caveats.
+
+The next one, **Firmware vs reality**, puts what the firmware reads and believes next to the
+truth: the sensor values it reads against the ones the bridge sent, and its estimate of attitude,
+altitude and vertical speed against Webots. It also shows the firmware's clock against the
+simulation's, the thrust command as the firmware received it, where the time of each step goes
+and the firmware supervisor's state. **Firmware internals** goes one step further inside: the
+raw gyroscope register counts and the noise the firmware saw when it calibrated, the
+acceleration its supervisor watches, and the terms of its attitude and rate PIDs with the
+commands they hand to the motor mixer. The firmware's ~530 log variables are all read the same
+way and stored: plot any other from Grafana's **Explore** (fields `log_<group>.<name>`).
+
 ## Connect your own world
 
 Keep your worlds **outside** the `drone_firm_monitoring` folder, so that updating or
@@ -132,7 +150,8 @@ many drones, where, their names) stays in your Webots world.
 
 The main settings:
 
-- `[bridge]`: altitude target, hover thrust, loop rates, flight duration, and how long to
+- `[bridge]`: altitude target, hover thrust, loop rates, flight duration, how often to read
+  the firmware's resources (`resources_ms`, 0 = off), and how long to
   wait for the firmware to boot.
 - `[renode]`: the image and the first port.
 - `[monitoring]`: turn Grafana and the ingesters on or off.

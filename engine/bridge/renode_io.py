@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import struct
 import sys
 import time
 from dataclasses import dataclass
@@ -20,6 +21,37 @@ STREAM_RE = re.compile(r"streaming=(?P<s>\d+).*virt_hz=(?P<vh>[0-9.]+)")
 PREFLIGHT_RE = re.compile(r"preflight_ok=(?P<p>\d+).*state=(?P<st>\d+)")
 CALIB_RE = re.compile(r"calibrated=(?P<c>\d+)")
 VIRT_RE = re.compile(r"virt=(?P<v>[0-9.]+)")
+LOGV_RE = re.compile(r"logv n=(?P<n>\d+) (?P<vals>[0-9a-f,]*)")
+_LOGV_FMT = {"u8": ("B", "B"), "i8": ("B", "b"), "u16": ("H", "H"), "i16": ("H", "h"), "f16": ("H", "e"),
+             "u32": ("I", "I"), "i32": ("I", "i"), "f32": ("I", "f")}
+
+
+def load_log_table(path: str) -> list[tuple[str, str]]:
+    """(name, type) of the firmware log variables in engine/firmware/log_<version>.tsv, in file order."""
+    rows = []
+    for line in open(path):
+        if line.startswith("#") or not line.strip():
+            continue
+        name, typ, _addr = line.rstrip("\n").split("\t")
+        rows.append((name, typ))
+    return rows
+
+
+def log_table_sha(path: str) -> str | None:
+    """sha256 of the cf2.elf the table belongs to (from its header)."""
+    for line in open(path):
+        m = re.search(r"sha256 ([0-9a-f]{64})", line)
+        if m:
+            return m.group(1)
+        if not line.startswith("#"):
+            break
+    return None
+
+
+RES_RE = re.compile(
+    r"res ins=(?P<ins>\d+) virt=(?P<virt>[0-9.]+) found=(?P<found>\d+) kernel=(?P<kernel>\d+) "
+    r"heap_free=(?P<hfree>\d+) heap_min=(?P<hmin>\d+) tasks=(?P<tasks>.*)$", re.M
+)
 # Host time reported by lockstep_step (monitor_cf.py), in ms.
 STEP_TIMING_RE = re.compile(
     r"pre_ms=(?P<pre>[0-9.]+)\s+run_ms=(?P<run>[0-9.]+)\s+cb_ms=(?P<cb>[0-9.]+)\s+cb_n=(?P<n>\d+)"
@@ -230,3 +262,39 @@ class RenodeBridge:
             int(m.group("m1")), int(m.group("m2")), int(m.group("m3")), int(m.group("m4"))
         )
         return ratios, float(v.group("v"))
+
+    def logvars(self, table: list[tuple[str, str]]) -> dict:
+        """The firmware's log variables, read from RAM with the emulation paused (`logvars` in
+        monitor_cf.py), decoded with their types. Reading them does not change the run."""
+        raw = self.client.query("logvars") or ""
+        m = LOGV_RE.search(raw)
+        if not m or int(m.group("n")) != len(table):
+            raise RuntimeError(f"logvars failed: {raw[:200]!r}")
+        out = {}
+        for (name, typ), hx in zip(table, m.group("vals").split(",")):
+            raw_fmt, fmt = _LOGV_FMT[typ]
+            out[name] = float(struct.unpack("<" + fmt, struct.pack("<" + raw_fmt, int(hx, 16)))[0])
+        return out
+
+    def resources(self) -> dict:
+        """What the firmware is using, read from RAM with the emulation paused (`resources` in
+        monitor_cf.py): instructions executed so far, the heap, and per FreeRTOS task its CPU time
+        (us of virtual time) and its unused stack (bytes). Reading it does not change the run."""
+        raw = self.client.query("resources") or ""
+        m = RES_RE.search(raw)
+        if not m:
+            raise RuntimeError(f"resources failed: {raw!r}")
+        tasks = {}
+        for entry in filter(None, m.group("tasks").split("|")):
+            name, runtime, free = entry.rsplit(",", 2)
+            key = re.sub(r"[^A-Za-z0-9_]", "_", name) or "unnamed"
+            tasks[key] = {"cpu_us": float(runtime), "stack_free_b": float(free)}
+        return {
+            "ins": float(m.group("ins")),
+            "fw_t": float(m.group("virt")),
+            "tasks_found": float(m.group("found")),
+            "tasks_kernel": float(m.group("kernel")),
+            "heap_free_b": float(m.group("hfree")),
+            "heap_min_free_b": float(m.group("hmin")),
+            "task": tasks,
+        }

@@ -49,7 +49,7 @@ RUNS = REPO / "runs"
 LABEL = "dfm"
 # Version of this repo. The image with the same version is published on Docker Hub by
 # .github/workflows/image.yml when the tag v<VERSION> is pushed.
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 IMAGE = f"jonrecartenaitec/drone_firm_monitoring:{VERSION}"
 
 # Defaults; config.toml (or config.example.toml) overrides them.
@@ -66,6 +66,11 @@ DEFAULTS: dict = {
         "hover_thrust": 31000,
         "imu_hz": 1000,           # the real Crazyflie reads its IMU at 1 kHz (SENSORS_READ_RATE_HZ)
         "gyro_lpf_tau_s": 0.0,    # bridge-side low-pass on the gyro (0 = off; the firmware filters)
+        "resources_ms": 100,      # lockstep: read the firmware's CPU/stack/heap use every N ms of simulated time (0 = off)
+        "log_vars": True,         # with it, also read the firmware's log variables (engine/firmware/log_<version>.tsv)
+        # lockstep: roll and pitch doublets (+A deg for half of doublet_s, then -A) to see how the
+        # drone and its attitude estimate respond; 0 = off (plain hover).
+        "doublet_deg": 0.0, "doublet_s": 1.0, "roll_doublet_at_s": 10.0, "pitch_doublet_at_s": 15.0,
         "loop_hz": 12,            # clock mode only
         "duration_s": 30,         # simulated seconds in lockstep, wall seconds in clock mode
         "gate_timeout_s": 900,
@@ -214,7 +219,18 @@ def repo_mounts() -> list[str]:
             "-v", f"{ENGINE / 'scripts' / 'monitor_cf.py'}:/dfm/monitor_cf.py:ro"]
 
 
-def start_renode(drone: str, port: int, image: str, run_id: str, paused: bool = False) -> str:
+def log_table_for(labels: dict) -> Path | None:
+    """The firmware's log-variable table (engine/firmware/log_<version>.tsv) if it belongs to the very
+    cf2.elf in the image (same sha256), else None: other addresses would be read."""
+    path = ENGINE / "firmware" / f"log_{labels.get('dfm.firmware.ref')}.tsv"
+    if not path.exists():
+        return None
+    m = re.search(r"sha256 ([0-9a-f]{64})", path.read_text().split("\n# name", 1)[0])
+    return path if m and m.group(1) == labels.get("dfm.firmware.sha256") else None
+
+
+def start_renode(drone: str, port: int, image: str, run_id: str, paused: bool = False,
+                 logvars: Path | None = None) -> str:
     """The entrypoint prepares firmware, profile and monitor.py. paused (lockstep): the machine
     is not started, so the firmware only runs when the bridge advances it and every flight
     starts from the same state."""
@@ -226,6 +242,7 @@ def start_renode(drone: str, port: int, image: str, run_id: str, paused: bool = 
         "-p", f"127.0.0.1:{port}:9999",
         *(["-e", "DFM_START_PAUSED=1"] if paused else []),
         *repo_mounts(),
+        *(["-v", f"{logvars}:/dfm/logvars.tsv:ro"] if logvars else []),
         # Renode's default config, but with the monitor history going to /dev/null: Renode
         # rewrites the whole history file after every command, so each lockstep step got a
         # little slower than the previous one (measured 6 Nov 2026).
@@ -275,7 +292,10 @@ def bridge_args(cfg: dict, d: Drone) -> list[str]:
         "--mode", str(b["mode"]), "--wait-preflight", "--gate-timeout", str(b["gate_timeout_s"]),
         "--sync", str(b["sync"]), "--step-ms", str(b["step_ms"]),
         "--imu-hz", str(b["imu_hz"]), "--loop-hz", str(b["loop_hz"]), "--seconds", str(b["duration_s"]),
-        "--status-every", "2", "--port", str(d.renode_port), "--gyro-sign", "1,1,1", "--gyro-lpf-tau", str(b["gyro_lpf_tau_s"]),
+        "--status-every", "2", "--port", str(d.renode_port), "--gyro-sign", "1,1,1", "--gyro-lpf-tau", str(b["gyro_lpf_tau_s"]), "--resources-ms", str(b["resources_ms"]),
+        *(["--logvars", b["_logvars"]] if b.get("_logvars") else []),
+        "--doublet-deg", str(b["doublet_deg"]), "--doublet-s", str(b["doublet_s"]),
+        "--roll-doublet-at", str(b["roll_doublet_at_s"]), "--pitch-doublet-at", str(b["pitch_doublet_at_s"]),
         "--telemetry", str(d.jsonl),
         "--thrust", str(b["thrust"]), "--hover-thrust", str(b["hover_thrust"]),
         "--roll", "0", "--pitch", "0", "--yaw-rate", "0", "--alt-target", str(b["alt_target"]),
@@ -399,6 +419,13 @@ def cmd_up(args: argparse.Namespace) -> int:
     if args.no_monitoring:
         cfg["monitoring"]["enabled"] = False
     labels = image_labels(cfg["renode"]["image"])
+    if cfg["bridge"].get("log_vars") and float(cfg["bridge"].get("resources_ms", 0)) > 0:
+        table = log_table_for(labels)
+        if table:
+            cfg["bridge"]["_logvars"] = str(table)
+        else:
+            log(f"No log-variable table for firmware {labels.get('dfm.firmware.ref')} "
+                f"({str(labels.get('dfm.firmware.sha256'))[:12]}…): its log variables will not be read")
     if shutil.which("docker") is None or docker("ps", check=False).returncode != 0:
         fatal("Cannot use Docker without sudo. Is it installed and is your user in the docker group?")
 
@@ -446,7 +473,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         log(f"Starting {len(drones)} Renode containers…")
         for d in drones:
             d.container = start_renode(d.name, d.renode_port, cfg["renode"]["image"], run_id,
-                                       paused=cfg["bridge"]["sync"] == "lockstep")
+                                       paused=cfg["bridge"]["sync"] == "lockstep",
+                                       logvars=Path(cfg["bridge"]["_logvars"]) if cfg["bridge"].get("_logvars") else None)
         wait_machine_started([d.container for d in drones])
         if cfg["monitoring"]["enabled"]:
             compose = MONITORING / "docker-compose.yml"
